@@ -5,9 +5,15 @@ import { sql } from "@/lib/db";
 import { getPublicSettings } from "@/lib/settings";
 import { formatTime } from "@/lib/format";
 
-export default async function AdminPage() {
+export default async function AdminPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ error?: string }>;
+}) {
   const viewer = await getViewer();
+  if (!viewer.member) redirect("/login");
   if (!isStaff(viewer.member)) redirect("/");
+  const { error } = await searchParams;
   const settings = await getPublicSettings();
   const reports = await sql<{
     id: number;
@@ -32,6 +38,7 @@ export default async function AdminPage() {
   return (
     <div style={{ padding: "24px 0 48px", display: "grid", gap: 16 }}>
       <h1 className="page-title">管理后台</h1>
+      {error ? <div className="notice">{error}</div> : null}
       <section className="card" style={{ padding: 18 }}>
         <h2 className="section-title">站点设置</h2>
         <form action={adminSettingAction} className="form-grid">

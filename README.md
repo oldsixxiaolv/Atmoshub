@@ -9,10 +9,17 @@ npm install
 env -u DATABASE_URL npm run dev
 ```
 
-开发服务器默认使用本地 PGlite。未设置发布环境变量时，登录身份为本地模拟访客，仅用于预览。
+开发服务器默认使用本地 PGlite，数据保存在 `.pglite/`，重启后仍在。未设置 `DATABASE_URL` 时，生产启动 `next start` 也使用同一本地库。
+
+## 登录
+
+- 站点登录页：`/login`
+- 支持 GitHub 与 ORCID
+- 需要环境变量：`GITHUB_CLIENT_ID`、`GITHUB_CLIENT_SECRET`、`ORCID_CLIENT_ID`、`ORCID_CLIENT_SECRET`
+- 可选：`AUTH_BASE_URL`
+- 未配置密钥时，登录入口会失败并回到登录页，站点本身仍可阅读
+- 不登录可阅读和搜索；发帖、回复、点赞、举报需要登录
 
 ## 说明
 
-- 不提供本站自己的注册登录页，发布后使用平台登录。
-- 不登录可阅读；发帖等操作需要登录身份。
 - 社区共享 AI 额度与成员贡献属于后续阶段，尚未开放。

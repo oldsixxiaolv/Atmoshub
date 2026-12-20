@@ -1,5 +1,3 @@
-import { headers } from "next/headers";
-import { getIdentity, type Identity } from "../../cursor/identity";
 import { sql } from "./db";
 import { readSessionMember } from "./oauth";
 
@@ -23,23 +21,15 @@ export type Member = {
 };
 
 export type Viewer = {
-  identity: Identity | null;
   member: Member | null;
-  simulated: boolean;
 };
 
 export async function getViewer(): Promise<Viewer> {
   const sessionMember = await readSessionMember();
-  if (sessionMember) {
-    await sql("update members set last_seen_at = now() where id = $1", [sessionMember.id]);
-    return { identity: null, member: sessionMember, simulated: false };
-  }
-  const identity = await getIdentity(await headers());
-  return {
-    identity: identity.verified ? identity : null,
-    member: null,
-    simulated: identity.verified ? identity.simulated : false,
-  };
+  if (!sessionMember) return { member: null };
+  if (sessionMember.status === "banned") return { member: null };
+  await sql("update members set last_seen_at = now() where id = $1", [sessionMember.id]);
+  return { member: sessionMember };
 }
 
 export function isStaff(member: Member | null): boolean {

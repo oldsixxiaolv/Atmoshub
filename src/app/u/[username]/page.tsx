@@ -5,14 +5,24 @@ import { getViewer } from "@/lib/auth";
 import { TRUST_NAMES } from "@/lib/constants";
 import { formatTime } from "@/lib/format";
 import { getMemberByUsername, memberActivity } from "@/lib/forum";
+import { safeDecodeURIComponent } from "@/lib/ids";
 
-export default async function ProfilePage({ params }: { params: Promise<{ username: string }> }) {
-  const { username } = await params;
+export default async function ProfilePage({
+  params,
+  searchParams,
+}: {
+  params: Promise<{ username: string }>;
+  searchParams: Promise<{ error?: string }>;
+}) {
+  const { username: raw } = await params;
+  const username = safeDecodeURIComponent(raw);
+  if (!username) notFound();
   const member = await getMemberByUsername(username);
   if (!member) notFound();
   const viewer = await getViewer();
   const activity = await memberActivity(member.id);
   const own = viewer.member?.id === member.id;
+  const { error } = await searchParams;
 
   return (
     <div style={{ padding: "24px 0 48px", display: "grid", gap: 16 }}>
@@ -25,6 +35,7 @@ export default async function ProfilePage({ params }: { params: Promise<{ userna
           <div className="meta">收到的赞 {activity.likes}</div>
         </div>
       </section>
+      {error ? <div className="notice">{error}</div> : null}
       {own ? (
         <section className="card" style={{ padding: 20 }}>
           <h2 className="section-title">账号设置</h2>

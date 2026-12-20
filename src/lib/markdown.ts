@@ -4,7 +4,12 @@ import DOMPurify from "isomorphic-dompurify";
 marked.setOptions({ gfm: true, breaks: true });
 
 export function renderMarkdown(source: string): string {
-  const raw = marked.parse(source, { async: false }) as string;
+  let raw = "";
+  try {
+    raw = marked.parse(source, { async: false }) as string;
+  } catch {
+    raw = source.replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char] ?? char);
+  }
   return DOMPurify.sanitize(raw, {
     ALLOWED_TAGS: [
       "p", "br", "strong", "em", "code", "pre", "blockquote", "ul", "ol", "li",

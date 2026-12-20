@@ -44,6 +44,8 @@ a:hover { color: var(--accent-dark); text-decoration: underline; }
 }
 .topbar a { color: var(--ink); text-decoration: none; }
 .topbar a:hover { color: var(--accent); text-decoration: none; }
+.topbar a.btn,
+.topbar a.btn:hover { color: #fff; }
 
 .masthead {
   display: flex;

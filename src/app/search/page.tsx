@@ -8,9 +8,10 @@ export default async function SearchPage({
   searchParams: Promise<{ q?: string; board?: string; tag?: string }>;
 }) {
   const { q = "", board = "", tag = "" } = await searchParams;
+  const keyword = q.trim().slice(0, 80);
   const boards = await listBoards();
   const tags = await listTags();
-  const topics = await listTopics({ q: q || undefined, boardSlug: board || undefined, tag: tag || undefined, sort: "latest" });
+  const topics = await listTopics({ q: keyword || undefined, boardSlug: board || undefined, tag: tag || undefined, sort: "latest" });
 
   return (
     <div className="layout">
@@ -18,7 +19,7 @@ export default async function SearchPage({
         <section>
           <h1 className="page-title">搜索</h1>
           <form className="form-grid">
-            <input type="search" name="q" defaultValue={q} placeholder="关键词" />
+            <input type="search" name="q" defaultValue={keyword} placeholder="关键词" />
             <select name="board" defaultValue={board}>
               <option value="">全部板块</option>
               {boards.map((item) => <option key={item.slug} value={item.slug}>{item.name}</option>)}

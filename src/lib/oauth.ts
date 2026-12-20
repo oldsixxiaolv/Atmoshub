@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { cookies } from "next/headers";
-import { sql } from "./db";
+import { isUniqueViolation, sql } from "./db";
 import { slugUsername } from "./format";
 import type { Member } from "./auth";
 
@@ -30,24 +30,49 @@ export function providerReady(provider: OAuthProvider) {
 export function publicOrigin(request: Request) {
   const configured = process.env.AUTH_BASE_URL?.trim();
   if (configured) return configured.replace(/\/$/, "");
-  return new URL(request.url).origin;
+  const url = new URL(request.url);
+  const forwardedHost = request.headers.get("x-forwarded-host")?.split(",")[0]?.trim();
+  const host = forwardedHost || request.headers.get("host")?.trim() || url.host;
+  const forwardedProto = request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim();
+  const proto = forwardedProto || url.protocol.replace(":", "") || "http";
+  return `${proto}://${host}`;
 }
 
 export function callbackUrl(request: Request, provider: OAuthProvider) {
   return `${publicOrigin(request)}/api/auth/${provider}/callback`;
 }
 
+export function appUrl(request: Request, path: string) {
+  return new URL(path, `${publicOrigin(request)}/`);
+}
+
+export function requestIsSecure(request: Request) {
+  return publicOrigin(request).startsWith("https://");
+}
+
 function hashToken(token: string) {
   return createHash("sha256").update(token).digest("hex");
 }
 
+async function readJson(response: Response) {
+  const text = await response.text();
+  if (!text) return null;
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return null;
+  }
+}
+
 export async function createOAuthState(provider: OAuthProvider) {
+  await sql("delete from oauth_states where created_at < now() - interval '1 day'");
   const state = randomBytes(24).toString("hex");
   await sql("insert into oauth_states (state, provider) values ($1, $2)", [state, provider]);
   return state;
 }
 
 export async function consumeOAuthState(state: string, provider: OAuthProvider) {
+  if (!state) return false;
   const rows = await sql<{ state: string }>(
     "delete from oauth_states where state = $1 and provider = $2 and created_at > now() - interval '15 minutes' returning state",
     [state, provider],
@@ -56,6 +81,7 @@ export async function consumeOAuthState(state: string, provider: OAuthProvider) 
 }
 
 export async function createSession(memberId: number) {
+  await sql("delete from sessions where expires_at <= now()");
   const token = randomBytes(32).toString("hex");
   await sql(
     "insert into sessions (token_hash, member_id, expires_at) values ($1, $2, now() + ($3::int * interval '1 day'))",
@@ -81,8 +107,12 @@ export async function deleteSession(token: string | undefined) {
 }
 
 export async function readSessionMember() {
-  const jar = await cookies();
-  return memberFromSessionToken(jar.get(SESSION_COOKIE)?.value);
+  try {
+    const jar = await cookies();
+    return await memberFromSessionToken(jar.get(SESSION_COOKIE)?.value);
+  } catch {
+    return null;
+  }
 }
 
 export function sessionCookie(token: string, secure: boolean) {
@@ -111,25 +141,32 @@ export async function upsertOAuthMember(input: {
       input.displayName || existing[0].display_name,
       input.email || null,
     ]);
-    return existing[0];
+    const refreshed = await sql<Member>("select * from members where id = $1", [existing[0].id]);
+    return refreshed[0] ?? existing[0];
   }
+
   const base = slugUsername(input.displayName || input.providerUserId);
-  let username = base;
-  for (let i = 0; i < 20; i += 1) {
-    const clash = await sql("select id from members where username = $1", [username]);
-    if (clash.length === 0) break;
-    username = `${base}${i + 2}`;
+  for (let i = 0; i < 25; i += 1) {
+    const username = i === 0 ? base : `${base}${i + 1}`;
+    try {
+      const inserted = await sql<Member>(
+        `insert into members (identity_sub, username, display_name, email, role, trust_level)
+         values ($1,$2,$3,$4,'member',0) returning *`,
+        [identitySub, username, input.displayName || username, input.email || null],
+      );
+      if (inserted[0]) return inserted[0];
+    } catch (error) {
+      if (!isUniqueViolation(error)) throw error;
+      const raced = await sql<Member>("select * from members where identity_sub = $1", [identitySub]);
+      if (raced[0]) return raced[0];
+    }
   }
-  const inserted = await sql<Member>(
-    `insert into members (identity_sub, username, display_name, email, role, trust_level)
-     values ($1,$2,$3,$4,'member',0) returning *`,
-    [identitySub, username, input.displayName || username, input.email || null],
-  );
-  return inserted[0];
+  throw new Error("无法创建登录账号，请稍后再试。");
 }
 
 export async function exchangeGitHub(code: string, redirectUri: string) {
   const { clientId, clientSecret } = providerConfig("github");
+  if (!clientId || !clientSecret) throw new Error("GitHub 登录尚未配置。");
   const tokenRes = await fetch("https://github.com/login/oauth/access_token", {
     method: "POST",
     headers: { accept: "application/json", "content-type": "application/json" },
@@ -140,8 +177,8 @@ export async function exchangeGitHub(code: string, redirectUri: string) {
       redirect_uri: redirectUri,
     }),
   });
-  const tokenJson = (await tokenRes.json()) as { access_token?: string; error?: string };
-  if (!tokenJson.access_token) throw new Error("GitHub 未能返回访问令牌。");
+  const tokenJson = (await readJson(tokenRes)) as { access_token?: string; error?: string } | null;
+  if (!tokenRes.ok || !tokenJson?.access_token) throw new Error("GitHub 未能返回访问令牌。");
   const userRes = await fetch("https://api.github.com/user", {
     headers: {
       accept: "application/vnd.github+json",
@@ -149,8 +186,8 @@ export async function exchangeGitHub(code: string, redirectUri: string) {
       "user-agent": "Atmos",
     },
   });
-  const user = (await userRes.json()) as { id?: number; login?: string; name?: string | null; email?: string | null };
-  if (!user.id) throw new Error("GitHub 未能返回用户资料。");
+  const user = (await readJson(userRes)) as { id?: number; login?: string; name?: string | null; email?: string | null } | null;
+  if (!userRes.ok || !user?.id) throw new Error("GitHub 未能返回用户资料。");
   let email = user.email ?? null;
   if (!email) {
     const emailRes = await fetch("https://api.github.com/user/emails", {
@@ -160,8 +197,11 @@ export async function exchangeGitHub(code: string, redirectUri: string) {
         "user-agent": "Atmos",
       },
     });
-    const emails = (await emailRes.json()) as { email: string; primary: boolean; verified: boolean }[];
-    email = emails.find((item) => item.primary && item.verified)?.email ?? emails.find((item) => item.verified)?.email ?? null;
+    const emails = await readJson(emailRes);
+    if (emailRes.ok && Array.isArray(emails)) {
+      const list = emails as { email?: string; primary?: boolean; verified?: boolean }[];
+      email = list.find((item) => item.primary && item.verified)?.email ?? list.find((item) => item.verified)?.email ?? null;
+    }
   }
   return {
     providerUserId: String(user.id),
@@ -172,6 +212,7 @@ export async function exchangeGitHub(code: string, redirectUri: string) {
 
 export async function exchangeOrcid(code: string, redirectUri: string) {
   const { clientId, clientSecret } = providerConfig("orcid");
+  if (!clientId || !clientSecret) throw new Error("ORCID 登录尚未配置。");
   const body = new URLSearchParams({
     client_id: clientId,
     client_secret: clientSecret,
@@ -184,8 +225,8 @@ export async function exchangeOrcid(code: string, redirectUri: string) {
     headers: { accept: "application/json", "content-type": "application/x-www-form-urlencoded" },
     body,
   });
-  const tokenJson = (await tokenRes.json()) as { orcid?: string; name?: string; error?: string };
-  if (!tokenJson.orcid) throw new Error("ORCID 未能返回用户标识。");
+  const tokenJson = (await readJson(tokenRes)) as { orcid?: string; name?: string; error?: string } | null;
+  if (!tokenRes.ok || !tokenJson?.orcid) throw new Error("ORCID 未能返回用户标识。");
   return {
     providerUserId: tokenJson.orcid,
     displayName: tokenJson.name?.trim() || tokenJson.orcid,

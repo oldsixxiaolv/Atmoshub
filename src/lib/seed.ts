@@ -1,5 +1,5 @@
 import { ALL_TAGS, BOARDS, TAG_GROUPS } from "./constants";
-import { query } from "./db";
+import { query, withDbTransaction } from "./db";
 
 type SeedMember = {
   username: string;
@@ -393,8 +393,15 @@ conda install -c conda-forge xarray netcdf4 cfgrib eccodes cartopy matplotlib pa
 ];
 
 export async function seedIfEmpty() {
-  const existing = await query<{ n: string }>("select count(*)::text as n from boards");
-  if (Number(existing[0]?.n ?? 0) > 0) return;
+  await withDbTransaction(async () => {
+    await query("select pg_advisory_xact_lock(7272742)");
+    const existing = await query<{ n: string }>("select count(*)::text as n from boards");
+    if (Number(existing[0]?.n ?? 0) > 0) return;
+    await seedForum();
+  });
+}
+
+async function seedForum() {
 
   for (const [index, board] of BOARDS.entries()) {
     await query(

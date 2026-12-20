@@ -5,11 +5,12 @@ import {
   MAX_TAGS_PER_TOPIC,
   POST_INTERVAL_MS,
 } from "./constants";
-import { sql } from "./db";
+import { sql, withTransaction } from "./db";
 import { countImages, countLinks, extractMentions } from "./markdown";
 import type { Member } from "./auth";
 import { canPost, isStaff } from "./auth";
 import { getSetting } from "./settings";
+import { parsePositiveInt } from "./ids";
 
 export type Board = {
   id: number;
@@ -97,7 +98,7 @@ export async function listTopics(options: {
     params.push(`%${options.q}%`);
     where.push(`(t.title ilike $${params.length} or exists (select 1 from posts p where p.topic_id = t.id and p.body ilike $${params.length}))`);
   }
-  params.push(options.limit ?? 50);
+  params.push(Math.min(Math.max(options.limit ?? 50, 1), 100));
   const rows = await sql<TopicListItem & { tag_list: string | null }>(
     `select t.id, t.title, t.pinned, t.closed, t.hidden, t.reply_count, t.view_count, t.last_reply_at, t.created_at, t.solved_post_id,
             b.slug as board_slug, b.name as board_name, m.username as author_username, m.display_name as author_name,
@@ -114,6 +115,7 @@ export async function listTopics(options: {
 }
 
 export async function getTopic(id: number) {
+  if (!parsePositiveInt(id)) return null;
   const rows = await sql<
     TopicListItem & { board_id: number; allow_solved: boolean; staff_only: boolean; author_id: number }
   >(
@@ -133,6 +135,7 @@ export async function getTopic(id: number) {
 }
 
 export async function listPosts(topicId: number, includeHidden = false): Promise<PostRow[]> {
+  if (!parsePositiveInt(topicId)) return [];
   return sql<PostRow>(
     `select p.*, m.username as author_username, m.display_name as author_name, m.role as author_role
      from posts p join members m on m.id = p.author_id
@@ -242,25 +245,32 @@ export async function createTopic(member: Member, input: { boardSlug: string; ti
   await enforceInterval(member);
   await enforceNewUserLimits(member, body);
   const review = await reviewStatusFor(member);
-  const topic = await sql<{ id: number }>(
-    `insert into topics (board_id, author_id, title, review_status, hidden)
-     values ($1,$2,$3,$4,$5) returning id`,
-    [board.id, member.id, title, review, review === "pending"],
-  );
-  const post = await sql<{ id: number }>(
-    "insert into posts (topic_id, author_id, body, is_first, review_status, hidden) values ($1,$2,$3,true,$4,$5) returning id",
-    [topic[0].id, member.id, body, review, review === "pending"],
-  );
-  for (const tag of tags) {
-    await sql("insert into topic_tags (topic_id, tag_id) select $1, id from tags where name = $2", [topic[0].id, tag]);
-  }
-  await sql("update members set last_post_at = now() where id = $1", [member.id]);
-  await notifyMentions(member, topic[0].id, post[0].id, body);
-  return { topicId: topic[0].id, pending: review === "pending" };
+  return withTransaction(async () => {
+    const topic = await sql<{ id: number }>(
+      `insert into topics (board_id, author_id, title, review_status, hidden)
+       values ($1,$2,$3,$4,$5) returning id`,
+      [board.id, member.id, title, review, review === "pending"],
+    );
+    const topicId = topic[0]?.id;
+    if (!topicId) throw new Error("发帖失败，请稍后再试。");
+    const post = await sql<{ id: number }>(
+      "insert into posts (topic_id, author_id, body, is_first, review_status, hidden) values ($1,$2,$3,true,$4,$5) returning id",
+      [topicId, member.id, body, review, review === "pending"],
+    );
+    const postId = post[0]?.id;
+    if (!postId) throw new Error("发帖失败，请稍后再试。");
+    for (const tag of tags) {
+      await sql("insert into topic_tags (topic_id, tag_id) select $1, id from tags where name = $2", [topicId, tag]);
+    }
+    await sql("update members set last_post_at = now() where id = $1", [member.id]);
+    await notifyMentions(member, topicId, postId, body);
+    return { topicId, postId, pending: review === "pending" };
+  });
 }
 
 export async function createReply(member: Member, topicId: number, body: string) {
   if (!canPost(member)) throw new Error("当前账号不能回复。");
+  if (!parsePositiveInt(topicId)) throw new Error("话题不存在。");
   const topic = await getTopic(topicId);
   if (!topic || topic.hidden) throw new Error("话题不存在。");
   if (topic.closed) throw new Error("话题已关闭。");
@@ -270,22 +280,26 @@ export async function createReply(member: Member, topicId: number, body: string)
   await enforceInterval(member);
   await enforceNewUserLimits(member, text, topicId);
   const review = await reviewStatusFor(member);
-  const post = await sql<{ id: number }>(
-    "insert into posts (topic_id, author_id, body, is_first, review_status, hidden) values ($1,$2,$3,false,$4,$5) returning id",
-    [topicId, member.id, text, review, review === "pending"],
-  );
-  if (review === "published") {
-    await sql("update topics set reply_count = reply_count + 1, last_reply_at = now() where id = $1", [topicId]);
-    if (topic.author_id !== member.id) {
-      await sql(
-        "insert into notifications (member_id, kind, topic_id, post_id, actor_id, body) values ($1,'reply',$2,$3,$4,$5)",
-        [topic.author_id, topicId, post[0].id, member.id, `${member.display_name} 回复了你的话题`],
-      );
+  return withTransaction(async () => {
+    const post = await sql<{ id: number }>(
+      "insert into posts (topic_id, author_id, body, is_first, review_status, hidden) values ($1,$2,$3,false,$4,$5) returning id",
+      [topicId, member.id, text, review, review === "pending"],
+    );
+    const postId = post[0]?.id;
+    if (!postId) throw new Error("回复失败，请稍后再试。");
+    if (review === "published") {
+      await sql("update topics set reply_count = reply_count + 1, last_reply_at = now() where id = $1", [topicId]);
+      if (topic.author_id !== member.id) {
+        await sql(
+          "insert into notifications (member_id, kind, topic_id, post_id, actor_id, body) values ($1,'reply',$2,$3,$4,$5)",
+          [topic.author_id, topicId, postId, member.id, `${member.display_name} 回复了你的话题`],
+        );
+      }
     }
-  }
-  await sql("update members set last_post_at = now() where id = $1", [member.id]);
-  await notifyMentions(member, topicId, post[0].id, text);
-  return { postId: post[0].id, pending: review === "pending" };
+    await sql("update members set last_post_at = now() where id = $1", [member.id]);
+    await notifyMentions(member, topicId, postId, text);
+    return { postId, pending: review === "pending" };
+  });
 }
 
 async function notifyMentions(actor: Member, topicId: number, postId: number, body: string) {
@@ -302,39 +316,62 @@ async function notifyMentions(actor: Member, topicId: number, postId: number, bo
 
 export async function toggleLike(member: Member, postId: number) {
   if (!canPost(member)) throw new Error("当前账号不能点赞。");
-  const existing = await sql("select 1 from likes where member_id = $1 and post_id = $2", [member.id, postId]);
-  if (existing.length) {
-    await sql("delete from likes where member_id = $1 and post_id = $2", [member.id, postId]);
-    await sql("update posts set like_count = greatest(like_count - 1, 0) where id = $1", [postId]);
-    return false;
-  }
-  await sql("insert into likes (member_id, post_id) values ($1,$2)", [member.id, postId]);
-  await sql("update posts set like_count = like_count + 1 where id = $1", [postId]);
-  const post = await sql<{ author_id: number; topic_id: number }>("select author_id, topic_id from posts where id = $1", [postId]);
-  if (post[0] && post[0].author_id !== member.id) {
-    await sql(
-      "insert into notifications (member_id, kind, topic_id, post_id, actor_id, body) values ($1,'like',$2,$3,$4,$5)",
-      [post[0].author_id, post[0].topic_id, postId, member.id, `${member.display_name} 赞了你的帖子`],
+  if (!parsePositiveInt(postId)) throw new Error("帖子不存在。");
+  return withTransaction(async () => {
+    const post = await sql<{ id: number; author_id: number; topic_id: number; hidden: boolean }>(
+      "select id, author_id, topic_id, hidden from posts where id = $1",
+      [postId],
     );
-    await maybePromote(post[0].author_id);
-  }
-  return true;
+    if (!post[0] || post[0].hidden) throw new Error("帖子不存在。");
+    const existing = await sql("select 1 from likes where member_id = $1 and post_id = $2", [member.id, postId]);
+    if (existing.length) {
+      await sql("delete from likes where member_id = $1 and post_id = $2", [member.id, postId]);
+      await sql("update posts set like_count = greatest(like_count - 1, 0) where id = $1", [postId]);
+      return false;
+    }
+    const inserted = await sql(
+      "insert into likes (member_id, post_id) values ($1,$2) on conflict do nothing returning post_id",
+      [member.id, postId],
+    );
+    if (inserted.length === 0) return true;
+    await sql("update posts set like_count = like_count + 1 where id = $1", [postId]);
+    if (post[0].author_id !== member.id) {
+      await sql(
+        "insert into notifications (member_id, kind, topic_id, post_id, actor_id, body) values ($1,'like',$2,$3,$4,$5)",
+        [post[0].author_id, post[0].topic_id, postId, member.id, `${member.display_name} 赞了你的帖子`],
+      );
+      await maybePromote(post[0].author_id);
+    }
+    return true;
+  });
 }
 
 export async function acceptSolution(member: Member, topicId: number, postId: number) {
+  if (!parsePositiveInt(topicId) || !parsePositiveInt(postId)) throw new Error("话题不存在。");
   const topic = await getTopic(topicId);
   if (!topic) throw new Error("话题不存在。");
   if (!topic.allow_solved) throw new Error("该板块不支持采纳答案。");
   if (topic.author_id !== member.id && !isStaff(member)) throw new Error("只有提问者或管理人员可以采纳答案。");
-  const post = await sql<{ id: number; is_first: boolean; topic_id: number }>("select id, is_first, topic_id from posts where id = $1", [postId]);
-  if (!post[0] || post[0].topic_id !== topicId || post[0].is_first) throw new Error("只能采纳一条回复。");
+  const post = await sql<{ id: number; is_first: boolean; topic_id: number; hidden: boolean }>(
+    "select id, is_first, topic_id, hidden from posts where id = $1",
+    [postId],
+  );
+  if (!post[0] || post[0].topic_id !== topicId || post[0].is_first || post[0].hidden) throw new Error("只能采纳一条回复。");
   await sql("update topics set solved_post_id = $1 where id = $2", [postId, topicId]);
 }
 
 export async function createReport(member: Member, postId: number, reason: string) {
   if (!canPost(member)) throw new Error("当前账号不能举报。");
+  if (!parsePositiveInt(postId)) throw new Error("帖子不存在。");
   const text = reason.trim();
   if (text.length < 4) throw new Error("请简要说明举报原因。");
+  const post = await sql<{ id: number; hidden: boolean }>("select id, hidden from posts where id = $1", [postId]);
+  if (!post[0] || post[0].hidden) throw new Error("帖子不存在。");
+  const existing = await sql(
+    "select id from reports where reporter_id = $1 and post_id = $2 and status = 'open'",
+    [member.id, postId],
+  );
+  if (existing.length) throw new Error("你已经举报过这篇内容。");
   await sql("insert into reports (reporter_id, post_id, reason) values ($1,$2,$3)", [member.id, postId, text]);
   const count = await sql<{ n: string }>(
     "select count(distinct reporter_id)::text as n from reports where post_id = $1 and status = 'open'",
@@ -401,8 +438,29 @@ async function maybePromote(memberId: number) {
 }
 
 export async function listAttachments(postId: number) {
+  if (!parsePositiveInt(postId)) return [];
   return sql<{ id: number; filename: string; mime: string; size_bytes: number }>(
     "select id, filename, mime, size_bytes from attachments where post_id = $1 order by id",
     [postId],
   );
+}
+
+export async function getAttachmentForDownload(id: number) {
+  if (!parsePositiveInt(id)) return null;
+  const rows = await sql<{
+    filename: string;
+    mime: string;
+    content_base64: string;
+    post_hidden: boolean | null;
+    topic_hidden: boolean | null;
+    author_id: number | null;
+  }>(
+    `select a.filename, a.mime, a.content_base64, p.hidden as post_hidden, t.hidden as topic_hidden, p.author_id
+     from attachments a
+     left join posts p on p.id = a.post_id
+     left join topics t on t.id = p.topic_id
+     where a.id = $1`,
+    [id],
+  );
+  return rows[0] ?? null;
 }

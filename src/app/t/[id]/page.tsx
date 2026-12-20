@@ -5,22 +5,24 @@ import { acceptAction, likeAction, replyAction, reportAction } from "@/app/actio
 import { getViewer, isStaff } from "@/lib/auth";
 import { formatTime } from "@/lib/format";
 import { getTopic, likedPostIds, listAttachments, listPosts, recordView, relatedTopics } from "@/lib/forum";
+import { parsePositiveInt } from "@/lib/ids";
 
 export default async function TopicPage({
   params,
   searchParams,
 }: {
   params: Promise<{ id: string }>;
-  searchParams: Promise<{ pending?: string; error?: string }>;
+  searchParams: Promise<{ pending?: string; error?: string; reported?: string }>;
 }) {
   const { id } = await params;
-  const { pending, error } = await searchParams;
-  const topicId = Number(id);
+  const { pending, error, reported } = await searchParams;
+  const topicId = parsePositiveInt(id);
+  if (!topicId) notFound();
   const topic = await getTopic(topicId);
   if (!topic) notFound();
   const viewer = await getViewer();
   if (topic.hidden && !isStaff(viewer.member) && topic.author_id !== viewer.member?.id) notFound();
-  await recordView(topicId, viewer.member);
+  await recordView(topicId, viewer.member).catch(() => undefined);
   const posts = await listPosts(topicId, isStaff(viewer.member));
   const liked = viewer.member ? await likedPostIds(viewer.member.id, posts.map((p) => p.id)) : new Set<number>();
   const related = await relatedTopics(topicId, topic.board_id, topic.tags);
@@ -40,6 +42,7 @@ export default async function TopicPage({
     <div className="layout">
       <div className="stack">
         {pending ? <div className="notice">内容已提交，正在等待审核。</div> : null}
+        {reported ? <div className="notice">举报已提交。</div> : null}
         {error ? <div className="notice">{error}</div> : null}
         {topic.hidden ? <div className="notice">该话题当前对普通访客隐藏。</div> : null}
         <section>
